@@ -8,9 +8,10 @@ use std::collections::HashSet;
 use std::num::NonZeroU64;
 use std::thread;
 
-use fancy_regex::Regex;
+use fancy_regex::Regex as FancyRegex;
 // #[cfg(feature = "python")]
 // use pyo3::prelude::*;
+use regex::Regex as PlainRegex;
 use rustc_hash::FxHashMap as HashMap;
 
 // #[cfg(feature = "python")]
@@ -19,6 +20,141 @@ use rustc_hash::FxHashMap as HashMap;
 pub type Rank = u32;
 
 use std::collections::BinaryHeap;
+
+const KIMI_PATTERN: &str = concat!(
+    r"[\p{Han}]+",
+    "|",
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
+    "|",
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
+    "|",
+    r"\p{N}{1,3}",
+    "|",
+    r" ?[^\s\p{L}\p{N}]+[\r\n]*",
+    "|",
+    r"\s*[\r\n]+",
+    "|",
+    r"\s+(?!\S)",
+    "|",
+    r"\s+",
+);
+
+const KIMI_PATTERN_NO_LOOKAHEAD: &str = concat!(
+    r"[\p{Han}]+",
+    "|",
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
+    "|",
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
+    "|",
+    r"\p{N}{1,3}",
+    "|",
+    r" ?[^\s\p{L}\p{N}]+[\r\n]*",
+    "|",
+    r"\s*[\r\n]+",
+    "|",
+    r"\s+",
+);
+
+#[derive(Clone)]
+pub(crate) enum CoreRegex {
+    Fancy(FancyRegex),
+    Plain(PlainRegex),
+    Kimi(KimiRegex),
+}
+
+#[derive(Clone)]
+pub(crate) struct KimiRegex {
+    regex: PlainRegex,
+}
+
+impl CoreRegex {
+    pub(crate) fn new(pattern: &str) -> anyhow::Result<Self> {
+        if pattern == KIMI_PATTERN {
+            return Ok(Self::Kimi(KimiRegex {
+                regex: PlainRegex::new(KIMI_PATTERN_NO_LOOKAHEAD)?,
+            }));
+        }
+        if let Ok(regex) = PlainRegex::new(pattern) {
+            return Ok(Self::Plain(regex));
+        }
+        Ok(Self::Fancy(FancyRegex::new(pattern)?))
+    }
+
+    fn for_each_piece(&self, text: &str, mut f: impl FnMut(&str)) {
+        match self {
+            Self::Fancy(regex) => {
+                for mat in regex.find_iter(text) {
+                    f(mat.unwrap().as_str());
+                }
+            }
+            Self::Plain(regex) => {
+                for mat in regex.find_iter(text) {
+                    f(mat.as_str());
+                }
+            }
+            Self::Kimi(regex) => regex.for_each_piece(text, f),
+        }
+    }
+
+    fn try_for_each_piece(&self, text: &str, mut f: impl FnMut(&str)) -> Result<(), EncodeError> {
+        match self {
+            Self::Fancy(regex) => {
+                for mat_res in regex.find_iter(text) {
+                    let mat = match mat_res {
+                        Ok(m) => m,
+                        Err(e) => {
+                            return Err(EncodeError {
+                                message: format!("Regex error while tokenizing: {e}"),
+                            });
+                        }
+                    };
+                    f(mat.as_str());
+                }
+            }
+            Self::Plain(regex) => {
+                for mat in regex.find_iter(text) {
+                    f(mat.as_str());
+                }
+            }
+            Self::Kimi(regex) => regex.for_each_piece(text, f),
+        }
+        Ok(())
+    }
+}
+
+impl KimiRegex {
+    fn for_each_piece(&self, text: &str, mut f: impl FnMut(&str)) {
+        let mut pos = 0;
+        while let Some(mat) = self.regex.find_at(text, pos) {
+            debug_assert_eq!(mat.start(), pos);
+            let end = kimi_whitespace_match_cut(text, mat.start(), mat.end()).unwrap_or(mat.end());
+            f(&text[mat.start()..end]);
+            pos = end;
+        }
+    }
+}
+
+fn next_char(text: &str, at: usize) -> Option<char> {
+    text.get(at..)?.chars().next()
+}
+
+fn kimi_whitespace_match_cut(text: &str, start: usize, end: usize) -> Option<usize> {
+    let matched = &text[start..end];
+    if next_char(text, end).is_none_or(char::is_whitespace) {
+        return None;
+    }
+    if matched.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n') {
+        return None;
+    }
+    if !matched.chars().all(char::is_whitespace) {
+        return None;
+    }
+    let (last_offset, _) = matched.char_indices().last()?;
+    if last_offset == 0 {
+        return None;
+    }
+    Some(start + last_offset)
+}
 
 #[derive(Eq, PartialEq, Clone, Copy)]
 struct Merge {
@@ -50,7 +186,7 @@ struct State {
     cur_rank: Rank,
 }
 
-fn _byte_pair_merge_large(ranks: &HashMap<Vec<u8>, Rank>, piece: &[u8]) -> Vec<Rank> {
+fn _byte_pair_merge_large_state(ranks: &HashMap<Vec<u8>, Rank>, piece: &[u8]) -> Vec<State> {
     let mut state = Vec::with_capacity(piece.len());
     state.push(State {
         prev: usize::MAX,
@@ -130,6 +266,11 @@ fn _byte_pair_merge_large(ranks: &HashMap<Vec<u8>, Rank>, piece: &[u8]) -> Vec<R
         state[right_start].next_rank = Rank::MAX;
     }
 
+    state
+}
+
+fn _byte_pair_merge_large(ranks: &HashMap<Vec<u8>, Rank>, piece: &[u8]) -> Vec<Rank> {
+    let state = _byte_pair_merge_large_state(ranks, piece);
     let mut result = Vec::new();
     let mut i = 0;
     while i < state.len() {
@@ -214,6 +355,26 @@ pub fn byte_pair_encode(piece: &[u8], ranks: &HashMap<Vec<u8>, Rank>) -> Vec<Ran
             .collect();
     }
     _byte_pair_merge_large(ranks, piece)
+}
+
+pub(crate) fn byte_pair_encode_count(piece: &[u8], ranks: &HashMap<Vec<u8>, Rank>) -> usize {
+    let piece_len = piece.len();
+
+    if piece_len == 1 {
+        return 1;
+    }
+    if piece_len < 100 {
+        return _byte_pair_merge(ranks, piece).len() - 1;
+    }
+
+    let state = _byte_pair_merge_large_state(ranks, piece);
+    let mut count = 0;
+    let mut i = 0;
+    while i < state.len() {
+        count += 1;
+        i = state[i].end;
+    }
+    count
 }
 
 pub fn byte_pair_split<'a>(piece: &'a [u8], ranks: &HashMap<Vec<u8>, Rank>) -> Vec<&'a [u8]> {
@@ -329,21 +490,21 @@ pub struct CoreBPE {
     pub(crate) special_tokens_encoder: HashMap<String, Rank>,
     pub(crate) decoder: HashMap<Rank, Vec<u8>>,
     pub(crate) special_tokens_decoder: HashMap<Rank, Vec<u8>>,
-    pub(crate) regex_tls: Vec<Regex>,
-    pub(crate) special_regex_tls: Vec<Regex>,
+    pub(crate) regex_tls: Vec<CoreRegex>,
+    pub(crate) special_regex_tls: Vec<FancyRegex>,
     #[allow(dead_code)]
     pub(crate) sorted_token_bytes: Vec<Vec<u8>>,
 }
 
 impl CoreBPE {
-    fn _get_tl_regex(&self) -> &Regex {
+    fn _get_tl_regex(&self) -> &CoreRegex {
         // See performance notes above for what this is about
         // It's also a little janky, please make a better version of it!
         // However, it's nice that this doesn't leak memory to short-lived threads
         &self.regex_tls[hash_current_thread() % MAX_NUM_THREADS]
     }
 
-    fn _get_tl_special_regex(&self) -> &Regex {
+    fn _get_tl_special_regex(&self) -> &FancyRegex {
         &self.special_regex_tls[hash_current_thread() % MAX_NUM_THREADS]
     }
 
@@ -370,13 +531,13 @@ impl CoreBPE {
         // just make things complicated :-)
         let regex = self._get_tl_regex();
         let mut ret = vec![];
-        for mat in regex.find_iter(text) {
-            let piece = mat.unwrap().as_str().as_bytes();
+        regex.for_each_piece(text, |piece| {
+            let piece = piece.as_bytes();
             match self.encoder.get(piece) {
                 Some(token) => ret.push(*token),
                 None => ret.extend(&byte_pair_encode(piece, &self.encoder)),
             }
-        }
+        });
         ret
     }
 
@@ -410,26 +571,17 @@ impl CoreBPE {
             let end = next_special.map_or(text.len(), |m| m.start());
 
             // Okay, here we go, compare this logic to encode_ordinary
-            for mat_res in regex.find_iter(&text[start..end]) {
-                let mat = match mat_res {
-                    Ok(m) => m,
-                    Err(e) => {
-                        return Err(EncodeError {
-                            message: format!("Regex error while tokenizing: {e}"),
-                        });
-                    }
-                };
-
-                let piece = mat.as_str().as_bytes();
+            regex.try_for_each_piece(&text[start..end], |piece| {
+                let piece = piece.as_bytes();
                 if let Some(token) = self.encoder.get(piece) {
                     last_piece_token_len = 1;
                     ret.push(*token);
-                    continue;
+                    return;
                 }
                 let tokens = byte_pair_encode(piece, &self.encoder);
                 last_piece_token_len = tokens.len();
                 ret.extend(&tokens);
-            }
+            })?;
 
             match next_special {
                 // And here we push the special token
@@ -447,6 +599,90 @@ impl CoreBPE {
         // last_piece_token_len is how many tokens came from the last regex split. This is used
         // for determining unstable tokens, since you can't merge across (stable) regex splits
         Ok((ret, last_piece_token_len))
+    }
+
+    fn count_piece(&self, piece: &[u8]) -> usize {
+        if self.encoder.contains_key(piece) {
+            1
+        } else {
+            byte_pair_encode_count(piece, &self.encoder)
+        }
+    }
+
+    pub(crate) fn count_ordinary_native(&self, text: &str) -> usize {
+        let regex = self._get_tl_regex();
+        let mut count = 0;
+        regex.for_each_piece(text, |piece| count += self.count_piece(piece.as_bytes()));
+        count
+    }
+
+    pub(crate) fn count_native(
+        &self,
+        text: &str,
+        allowed_special: &HashSet<&str>,
+    ) -> Result<usize, EncodeError> {
+        let special_regex = self._get_tl_special_regex();
+        let regex = self._get_tl_regex();
+        let mut count = 0;
+
+        let mut start = 0;
+        loop {
+            let mut next_special;
+            let mut start_find = start;
+            loop {
+                next_special = special_regex.find_from_pos(text, start_find).unwrap();
+                match next_special {
+                    Some(m) => {
+                        if allowed_special.contains(&text[m.start()..m.end()]) {
+                            break;
+                        }
+                        start_find = m.start() + 1;
+                    }
+                    None => break,
+                }
+            }
+            let end = next_special.map_or(text.len(), |m| m.start());
+
+            regex.try_for_each_piece(&text[start..end], |piece| {
+                count += self.count_piece(piece.as_bytes());
+            })?;
+
+            match next_special {
+                Some(m) => {
+                    count += 1;
+                    start = m.end();
+                }
+                None => break,
+            }
+        }
+
+        Ok(count)
+    }
+
+    pub(crate) fn count_with_special_tokens_native(&self, text: &str) -> usize {
+        let special_regex = self._get_tl_special_regex();
+        let regex = self._get_tl_regex();
+        let mut count = 0;
+
+        let mut start = 0;
+        loop {
+            let next_special = special_regex.find_from_pos(text, start).unwrap();
+            let end = next_special.as_ref().map_or(text.len(), |m| m.start());
+
+            regex.for_each_piece(&text[start..end], |piece| {
+                count += self.count_piece(piece.as_bytes());
+            });
+
+            match next_special {
+                Some(m) => {
+                    count += 1;
+                    start = m.end();
+                }
+                None => break,
+            }
+        }
+
+        count
     }
 
     fn _increase_last_piece_token_len(
@@ -678,7 +914,8 @@ impl CoreBPE {
 
 #[cfg(test)]
 mod tests {
-    // use fancy_regex::Regex;
+    use super::*;
+    use fancy_regex::Regex as FancyRegex;
     use rustc_hash::FxHashMap as HashMap;
 
     use crate::{Rank, byte_pair_split};
@@ -699,5 +936,54 @@ mod tests {
         let ranks = setup_ranks();
         let res = byte_pair_split(b"abab", &ranks);
         assert_eq!(res, vec![b"ab", b"ab"]);
+    }
+
+    #[test]
+    fn core_regex_uses_plain_when_supported() {
+        assert!(matches!(
+            CoreRegex::new(r"\p{N}{1,3}|[a-z]+").unwrap(),
+            CoreRegex::Plain(_)
+        ));
+        assert!(matches!(
+            CoreRegex::new(r"\s+(?!\S)|\s+").unwrap(),
+            CoreRegex::Fancy(_)
+        ));
+        assert!(matches!(
+            CoreRegex::new(KIMI_PATTERN).unwrap(),
+            CoreRegex::Kimi(_)
+        ));
+    }
+
+    #[test]
+    fn kimi_regex_fast_path_matches_fancy_boundaries() {
+        let fancy = FancyRegex::new(KIMI_PATTERN).unwrap();
+        let core_regex = CoreRegex::new(KIMI_PATTERN).unwrap();
+        let cases = [
+            "hello world",
+            "hello  world",
+            "hello   world",
+            "hello ",
+            "hello  ",
+            "hello\nworld",
+            "hello \nworld",
+            "hello  \nworld",
+            "你好world",
+            "你好 world",
+            "ABC's xyz",
+            "1234567",
+            "foo!!!\nbar",
+            "foo\t\tbar",
+            "foo\t\t",
+        ];
+
+        for case in cases {
+            let fancy_pieces = fancy
+                .find_iter(case)
+                .map(|m| m.unwrap().as_str().to_string())
+                .collect::<Vec<_>>();
+            let mut fast_pieces = Vec::new();
+            core_regex.for_each_piece(case, |piece| fast_pieces.push(piece.to_string()));
+            assert_eq!(fast_pieces, fancy_pieces, "mismatch for {case:?}");
+        }
     }
 }
