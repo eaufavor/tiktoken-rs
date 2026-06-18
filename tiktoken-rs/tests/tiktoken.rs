@@ -26,6 +26,20 @@ fn test_decode(bpe: &CoreBPE, text: &str, exected_tokens: Vec<Rank>) {
     assert_eq!(tokens, exected_tokens,);
 }
 
+fn assert_count_matches_encode(bpe: &CoreBPE, text: &str) {
+    assert_eq!(bpe.count_ordinary(text), bpe.encode_ordinary(text).len());
+    assert_eq!(
+        bpe.count_with_special_tokens(text),
+        bpe.encode_with_special_tokens(text).len()
+    );
+
+    let allowed = bpe.special_tokens();
+    assert_eq!(
+        bpe.count(text, &allowed),
+        bpe.encode(text, &allowed).0.len()
+    );
+}
+
 #[test]
 fn p50k_base_test() {
     let bpe = p50k_base().unwrap();
@@ -166,4 +180,26 @@ fn test_unicode_roundtrip() {
     test_roundtrip(&r50k_base().unwrap(), "我想借几本汉语书");
     test_roundtrip(&cl100k_base().unwrap(), "你会说中文吗？");
     test_roundtrip(&o200k_base().unwrap(), "ひらがなカタカナ漢字");
+}
+
+#[test]
+fn count_matches_encode() {
+    let texts = [
+        "hello world",
+        "",
+        "🍌This is a sentence",
+        "我想借几本汉语书",
+        &"ab ".repeat(512),
+    ];
+    let bpes: Vec<CoreBPE> = vec![
+        r50k_base().unwrap(),
+        p50k_base().unwrap(),
+        cl100k_base().unwrap(),
+        o200k_base().unwrap(),
+    ];
+    for bpe in &bpes {
+        for text in &texts {
+            assert_count_matches_encode(bpe, text);
+        }
+    }
 }

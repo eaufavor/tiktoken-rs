@@ -1,7 +1,7 @@
 use super::vendor_tiktoken::*;
 use anyhow::anyhow;
 use anyhow::Result;
-use fancy_regex::Regex;
+use fancy_regex::Regex as FancyRegex;
 use rustc_hash::FxHashMap as HashMap;
 
 /// Rust API
@@ -17,14 +17,14 @@ impl CoreBPE {
         special_tokens_encoder: HashMap<String, Rank>,
         pattern: &str,
     ) -> Result<Self> {
-        let regex = Regex::new(pattern)?;
+        let regex = CoreRegex::new(pattern)?;
 
         let special_regex = {
             let parts = special_tokens_encoder
                 .keys()
                 .map(|s| fancy_regex::escape(s))
                 .collect::<Vec<_>>();
-            Regex::new(&parts.join("|"))?
+            FancyRegex::new(&parts.join("|"))?
         };
 
         let decoder: HashMap<Rank, Vec<u8>> =
@@ -55,6 +55,28 @@ impl CoreBPE {
                 .collect(),
             sorted_token_bytes,
         })
+    }
+
+    // ====================
+    // Counting
+    // ====================
+
+    /// Returns the number of tokens that `encode_ordinary` would produce,
+    /// without returning the token list itself.
+    pub fn count_ordinary(&self, text: &str) -> usize {
+        self.count_ordinary_native(text)
+    }
+
+    /// Returns the number of tokens that `encode` would produce for the given
+    /// `allowed_special` set, without returning the token list itself.
+    pub fn count(&self, text: &str, allowed_special: &std::collections::HashSet<&str>) -> usize {
+        self.count_native(text, allowed_special)
+    }
+
+    /// Returns the number of tokens that `encode_with_special_tokens` would
+    /// produce, without returning the token list itself.
+    pub fn count_with_special_tokens(&self, text: &str) -> usize {
+        self.count_with_special_tokens_native(text)
     }
 
     // ====================
